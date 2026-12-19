@@ -1,46 +1,50 @@
-import os
-import threading
-from flask import Flask
-from google import genai
+import asyncio
 from telegram import Update
-from telegram.ext import ApplicationBuilder, ContextTypes, MessageHandler, filters
+from telegram.constants import ChatAction
+from telegram.ext import ContextTypes
 
-# Keys are loaded safely from Render's environment variables
-TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+def ask_gemini(user_text: str) -> str:
+    prompt = (
+        "You are a concise, high-yield Hematology tutor for a 4th-year medical student. "
+        "Focus only on Hematology (anemias, hemostasis/coagulation, leukemias, lymphomas, "
+        "blood smears, lab values, pathophysiology, diagnosis, and management). "
+        "If the student asks about a completely unrelated specialty, briefly remind them "
+        "this bot is for Hematology. "
+        f"Answer clearly: {user_text}"
+    )
+    response = client.models.generate_content(
+        model="gemini-3.6-flash",
+        contents=prompt,
+    )
+    return response.text or "No response generated."
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+async def keep_typing(bot, chat_id: int) -> None:
+    try:
+        while True:
+            await asyncio.sleep(4)
+            await bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    except asyncio.CancelledError:
+        pass
 
-# Minimal web server so Render knows the bot is alive
-app = Flask(__name__)
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_chat or not update.message or not update.message.text:
+        return
 
+    chat_id = update.effective_chat.id
 
-@app.route("/")
-def health():
-  return "Bot is running!"
+    # Show "typing..." right away
+    try:
+        await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
+    except Exception:
+        pass
 
+    # Keep "typing..." alive while Gemini generates the answer
+    typing_task = asyncio.create_task(keep_typing(context.bot, chat_id))
+    try:
+        reply = await asyncio.to_thread(ask_gemini, update.message.text)
+    finally:
+        typing_task.cancel()
+        await asyncio.gather(typing_task, return_exceptions=True)
 
-def run_web():
-  port = int(os.environ.get("PORT", 10000))
-  app.run(host="0.0.0.0", port=port)
+    await update.message.reply_text(reply)
 
-
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-  user_text = update.message.text
-  response = client.models.generate_content(
-      model="gemini-3.6-flash",
-      contents=(
-          "You are a concise, high-yield medical tutor for a 4th-year med"
-          f" student. Answer clearly:\n\n{user_text}"
-      ),
-  )
-  await update.message.reply_text(response.text)
-
-
-if __name__ == "__main__":
-  threading.Thread(target=run_web, daemon=True).start()
-  bot_app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
-  bot_app.add_handler(
-      MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)
-  )
-  bot_app.run_polling()
